@@ -1,4 +1,5 @@
 const http = require('http');
+const crypto = require('crypto');
 const admin = require('firebase-admin');
 const {
   Client,
@@ -9,6 +10,7 @@ const {
   OverwriteType,
   MessageFlags,
   Status,
+  Routes,
 } = require('discord.js');
 
 // ===================== 設定 =====================
@@ -370,36 +372,31 @@ client.on('guildCreate', registerCommands);
 const busy = new Set();
 const EPH = { flags: MessageFlags.Ephemeral };
 
-client.on('interactionCreate', async (i) => {
-  if (!i.isChatInputCommand() || !i.guild) return;
-  if (i.commandName !== 'save' && i.commandName !== 'update') return;
-
-  if (i.user.id !== i.guild.ownerId) {
-    return i.reply({ content: 'このコマンドはサーバー所有者のみ使用できます。', ...EPH }).catch(() => {});
+// コマンド本体。reply は応答メッセージを編集する関数（ゲートウェイ経由・HTTP経由で共通）
+async function runCommand(name, guild, userId, reply) {
+  if (userId !== guild.ownerId) {
+    return reply('このコマンドはサーバー所有者のみ使用できます。');
   }
-  if (busy.has(i.guildId)) {
-    return i.reply({ content: '処理中です。', ...EPH }).catch(() => {});
-  }
+  if (busy.has(guild.id)) return reply('処理中です。');
 
-  busy.add(i.guildId);
+  busy.add(guild.id);
   try {
-    await i.deferReply(EPH);
-    if (i.commandName === 'save') {
-      const snap = await takeSnapshot(i.guild);
-      await backupRef(i.guildId).set(snap);
+    if (name === 'save') {
+      const snap = await takeSnapshot(guild);
+      await backupRef(guild.id).set(snap);
       const cats = snap.channels.filter((c) => c.type === CT.GuildCategory).length;
-      await i.editReply(
+      await reply(
         `保存しました。ロール ${snap.roles.length} 件、カテゴリー ${cats} 件、チャンネル ${snap.channels.length - cats} 件`
       );
     } else {
-      const doc = await backupRef(i.guildId).get();
+      const doc = await backupRef(guild.id).get();
       if (!doc.exists) {
-        await i.editReply('保存データがありません。先に /save を実行してください。');
+        await reply('保存データがありません。先に /save を実行してください。');
       } else {
-        await i.editReply('適用中です。');
-        const stats = await applySnapshot(i.guild, doc.data());
+        await reply('適用中です。');
+        const stats = await applySnapshot(guild, doc.data());
         const fail = stats.roleFail + stats.chFail;
-        await i.editReply(
+        await reply(
           fail === 0
             ? '適用が完了しました。'
             : `適用が完了しました。失敗 ${fail} 件。BOTの権限とロール順位を確認してください。`
@@ -408,10 +405,22 @@ client.on('interactionCreate', async (i) => {
     }
   } catch (e) {
     console.error(e);
-    await i.editReply('エラーが発生しました。').catch(() => {});
+    await reply('エラーが発生しました。').catch(() => {});
   } finally {
-    busy.delete(i.guildId);
+    busy.delete(guild.id);
   }
+}
+
+// ゲートウェイ経由（Interactions Endpoint URL を設定していない場合）
+client.on('interactionCreate', async (i) => {
+  if (!i.isChatInputCommand() || !i.guild) return;
+  if (i.commandName !== 'save' && i.commandName !== 'update') return;
+  try {
+    await i.deferReply(EPH);
+  } catch {
+    return;
+  }
+  await runCommand(i.commandName, i.guild, i.user.id, (content) => i.editReply(content));
 });
 
 // ===================== 自動復活 =====================
@@ -439,10 +448,78 @@ setInterval(() => {
   }
 }, 30 * 1000);
 
-// Render Web Service用のHTTPサーバー
+// ===================== HTTP Interactions（スリープ中のBOTを起こす用） =====================
+// Developer Portal の Interactions Endpoint URL に https://<RenderのURL>/interactions を設定すると、
+// スリープ中でも、コマンドを実行した時点でDiscordがこのURLにアクセスしてRenderが起動する。
+// ただし起動に時間がかかるため、スリープ明け最初のコマンドは失敗表示になる。もう一度実行すれば通る。
+const PUBLIC_KEY = process.env.DISCORD_PUBLIC_KEY;
+const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+function verifySignature(body, signature, timestamp) {
+  try {
+    const key = crypto.createPublicKey({
+      key: Buffer.concat([SPKI_PREFIX, Buffer.from(PUBLIC_KEY, 'hex')]),
+      format: 'der',
+      type: 'spki',
+    });
+    return crypto.verify(null, Buffer.concat([Buffer.from(timestamp), body]), key, Buffer.from(signature, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+async function waitReady(ms) {
+  const start = Date.now();
+  while (client.ws.status !== Status.Ready) {
+    if (Date.now() - start > ms) throw new Error('ready timeout');
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+async function handleHttpInteraction(it) {
+  const reply = (content) =>
+    client.rest.patch(Routes.webhookMessage(it.application_id, it.token, '@original'), { body: { content } });
+  await waitReady(5 * 60 * 1000);
+  const guild = client.guilds.cache.get(it.guild_id) ?? (await client.guilds.fetch(it.guild_id));
+  await runCommand(it.data.name, guild, it.member.user.id, reply);
+}
+
+// ===================== Render Web Service用のHTTPサーバー =====================
 const PORT = process.env.PORT || 3000;
 http
   .createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/interactions') {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        const sig = req.headers['x-signature-ed25519'] || '';
+        const ts = req.headers['x-signature-timestamp'] || '';
+        if (!PUBLIC_KEY || !verifySignature(body, sig, ts)) {
+          res.writeHead(401);
+          return res.end('invalid');
+        }
+        let it;
+        try {
+          it = JSON.parse(body.toString());
+        } catch {
+          res.writeHead(400);
+          return res.end();
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (it.type === 1) return res.end(JSON.stringify({ type: 1 }));
+        if (it.type === 2 && it.guild_id && ['save', 'update'].includes(it.data?.name)) {
+          res.end(JSON.stringify({ type: 5, data: EPH }));
+          // 起動待ちで期限切れになった古いコマンドは実行しない
+          const age = Date.now() - Number((BigInt(it.id) >> 22n) + 1420070400000n);
+          if (age > 3000) return;
+          handleHttpInteraction(it).catch((e) => console.error(e));
+          return;
+        }
+        res.end(JSON.stringify({ type: 4, data: { content: '未対応です。', ...EPH } }));
+      });
+      return;
+    }
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('ok');
   })
@@ -454,7 +531,21 @@ if (SELF_URL) {
   setInterval(() => fetch(SELF_URL).catch(() => {}), 4 * 60 * 1000);
 }
 
-client.login(TOKEN).catch((e) => {
-  console.error('ログイン失敗', e);
-  process.exit(1);
-});
+// ログインに失敗しても落とさず、間隔を延ばしながら再試行する
+// （接続後の切断は discord.js が自動で再接続する）
+async function loginForever() {
+  let wait = 10 * 1000;
+  while (true) {
+    try {
+      await client.login(TOKEN);
+      return;
+    } catch (e) {
+      console.error('ログイン失敗', e.message);
+      if (e.code === 'TokenInvalid') process.exit(1); // トークン誤りは再試行しても無駄
+      console.error(`${wait / 1000}秒後に再試行します。`);
+      await new Promise((r) => setTimeout(r, wait));
+      wait = Math.min(wait * 2, 60 * 1000);
+    }
+  }
+}
+loginForever();
