@@ -14,8 +14,9 @@ const {
 // ===================== 設定 =====================
 const TOKEN = process.env.DISCORD_TOKEN;
 const FIREBASE_SA = process.env.FIREBASE_SERVICE_ACCOUNT; // サービスアカウントJSON全文
-// true にすると /update 時に保存データにないチャンネルとロールを削除する
-const DELETE_EXTRA = process.env.DELETE_EXTRA === 'true';
+// 初期値は有効。/update 時に保存データにないチャンネルとロールを削除する
+// 無効にしたい場合のみ環境変数 DELETE_EXTRA に false を設定する
+const DELETE_EXTRA = process.env.DELETE_EXTRA !== 'false';
 
 if (!TOKEN || !FIREBASE_SA) {
   console.error('DISCORD_TOKEN と FIREBASE_SERVICE_ACCOUNT を設定してください。');
